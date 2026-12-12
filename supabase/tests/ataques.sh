@@ -73,5 +73,20 @@ ok "carrera: stock en 0, nunca negativo" "$(s "select stock from products where 
 s "update orders set expires_at = now() - interval '1 minute' where status='pending'" >/dev/null
 q authenticated "{\"sub\":\"$(u 13)\"}" "select checkout('[{\"product_id\":\"$J\",\"quantity\":1}]')" >/dev/null
 ok "vencidas liberan stock" "$(s "select stock from products where id='$ULT'")" '^1$'
+# Remediación: acaparamiento de stock con cuentas truchas.
+CTL=$(s "select id from products where name like 'Control%'")
+ok "reserva de 10 minutos" "$(s "select column_default from information_schema.columns where table_name='orders' and column_name='expires_at'")" "00:10:00"
+qip(){ psql -X -q -t -A -p $PORT -U postgres -d t -c "set role authenticated; set request.jwt.claims = '{\"sub\":\"$(u $1)\"}'; set request.headers = '{\"x-forwarded-for\":\"$2, 10.0.0.1\"}'; select checkout('[{\"product_id\":\"$CTL\",\"quantity\":1}]')" 2>&1 | head -1; }
+for i in 3 4 5 6 7; do qip $i 203.0.113.9 >/dev/null; done
+ok "acaparamiento: la sexta reserva de la misma IP se rechaza" "$(qip 8 203.0.113.9)" 'too many reservations'
+ok "acaparamiento: otra IP compra igual" "$(qip 9 198.51.100.7)" 'order_id'
+ok "acaparamiento: el reemplazo propio no cuenta" "$(qip 3 203.0.113.9)" 'order_id'
+ok "acaparamiento: el hash de IP no es visible" "$(q authenticated "$A" "select count(*) from private.checkout_ip")" 'denied|denegado'
+ok "acaparamiento: no se guarda la IP en claro" "$(s "select count(*) from private.checkout_ip where ip_hash like '%203.0%'")" '^0$'
+s "update orders set expires_at = now() - interval '1 minute' where status='pending'" >/dev/null
+ok "release_expired libera vencidas sin esperar otra compra" "$(s "select private.release_expired() > 0")" '^t$'
+ok "release_expired: no quedan pending vencidas" "$(s "select count(*) from orders where status='pending' and expires_at < now()")" '^0$'
+ok "release_expired: stock del control repuesto" "$(s "select stock from products where id='$CTL'")" '^12$'
+ok "anon no ejecuta release_expired" "$(s "select has_function_privilege('anon','private.release_expired()','execute')")" '^f$'
 pg_ctl -D "$W/pg" stop >/dev/null; rm -rf "$W"
 [ "$FAIL" = 0 ] && echo "TODO VERDE" || { echo "HAY ROJOS"; exit 1; }
